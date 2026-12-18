@@ -1,0 +1,7 @@
+{
+  "game_advanced_systems_suite": {
+    "arc": true,
+    "out": "tests/conformance/game_advanced_systems_suite.out",
+    "src": "tests/conformance/game_advanced_systems_suite.zan"
+  }
+}
