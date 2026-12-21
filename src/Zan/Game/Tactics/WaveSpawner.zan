@@ -93,3 +93,9 @@ public class WaveSpawner {
         }
     }
 }
+
+// 生成怪物回调：波次号、怪物类型。
+public delegate void SpawnMonsterFn(int wave, int mobType);
+
+// 波次完成回调：波次号。
+public delegate void WaveCompleteFn(int wave);
