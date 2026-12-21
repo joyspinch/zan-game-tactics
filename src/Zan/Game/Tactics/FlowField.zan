@@ -3,24 +3,17 @@ using System;
 namespace Zan.Game.Tactics;
 
 // 海量单位集群流场寻路系统（Flow Field Pathfinding）。
-// 解决红警、帝国时代、千万塔防怪群的寻路 CPU 爆炸问题。
-// 算法原理：
-// 1. 代价图（Cost Field）：障碍物与地形通行阻力。
-// 2. 集成场（Integration Field）：以目标点为基准的波前扩散（Dijkstra/BFS）。
-// 3. 向量场（Vector Field / Flow Field）：每个格子预先计算出指向最小代价邻居的移动方向向量。
-// 无论视野内有 100 只怪还是 10,000 只怪，每个单位只需要 O(1) 地读取所在格子的向量即可完美避障并直奔目标！
 public class FlowField {
     public int cols;
     public int rows;
     public int cellSize;
     public double invCellSize;
 
-    public byte[] costField;  // 0~254: 通行代价(默认1), 255: 不可通行障碍
-    public int[] integrationField;  // 到达目标的累计总代价(Unreachable 为不可达)
-    public float[] flowDirX;  // X 方向单位流动向量 [-1.0 .. 1.0]
-    public float[] flowDirY;  // Y 方向单位流动向量 [-1.0 .. 1.0]
+    public byte[] costField;
+    public int[] integrationField;
+    public float[] flowDirX;
+    public float[] flowDirY;
 
-    // 广度优先循环队列（一维紧凑索引，零堆分配复用）
     public int[] queue;
     private bool[] inQueue;
     public int queueHead;
@@ -42,19 +35,23 @@ public class FlowField {
     };
 
     public FlowField(int cols, int rows, int cellSize) {
-        this.cols = cols > 0 ? cols : 64;
-        this.rows = rows > 0 ? rows : 64;
+        int cCnt = cols > 0 ? cols : 64;
+        int rCnt = rows > 0 ? rows : 64;
+        this.cols = cCnt;
+        this.rows = rCnt;
         this.cellSize = cellSize > 0 ? cellSize : 32;
         this.invCellSize = 1.0 / (double)this.cellSize;
 
-        int totalCells = this.cols * this.rows;
-        this.costField = new byte[totalCells];
-        this.integrationField = new int[totalCells];
+        int totalCells = cCnt * rCnt;
+        byte[] costs = new byte[totalCells];
+        int[] integ = new int[totalCells];
+        this.costField = costs;
+        this.integrationField = integ;
         this.flowDirX = new float[totalCells];
         this.flowDirY = new float[totalCells];
 
         this.queueCap = totalCells + 1;
-        this.queue = new int[queueCap];
+        this.queue = new int[this.queueCap];
         this.inQueue = new bool[totalCells];
         this.queueHead = 0;
         this.queueTail = 0;
@@ -63,7 +60,11 @@ public class FlowField {
         this.targetRow = -1;
         this.isDirty = true;
 
-        ResetCost();
+        int unr = FlowField.Unreachable;
+        for (int i = 0; i < totalCells; i = i + 1) {
+            costs[i] = (byte)1;
+            integ[i] = unr;
+        }
     }
 
     public static FlowField Create(int cols, int rows, int cellSize) {
@@ -78,35 +79,36 @@ public class FlowField {
         return r * cols + c;
     }
 
-    // 重置整个地图代价（默认全部通行代价为 1）。
     public void ResetCost() {
         int total = cols * rows;
+        byte[] costs = this.costField;
+        int[] integ = this.integrationField;
+        float[] fx = this.flowDirX;
+        float[] fy = this.flowDirY;
+        int unr = FlowField.Unreachable;
         for (int i = 0; i < total; i = i + 1) {
-            costField[i] = (byte)1;
-            integrationField[i] = FlowField.Unreachable;
-            flowDirX[i] = 0.0f;
-            flowDirY[i] = 0.0f;
+            costs[i] = (byte)1;
+            integ[i] = unr;
+            fx[i] = 0.0f;
+            fy[i] = 0.0f;
         }
         isDirty = true;
     }
 
-    // 设置指定格子的代价（255 代表不可通行的墙壁或建筑物）。
     public void SetCost(int col, int row, byte cost) {
         if (col < 0 || col >= cols || row < 0 || row >= rows) { return; }
-        int idx = Index(col, row);
+        int idx = row * cols + col;
         if (costField[idx] != cost) {
             costField[idx] = cost;
             isDirty = true;
         }
     }
 
-    // 判断指定格子是否为障碍物。
     public bool IsBlocked(int col, int row) {
         if (col < 0 || col >= cols || row < 0 || row >= rows) { return true; }
-        return costField[Index(col, row)] >= (byte)255;
+        return costField[row * cols + col] >= (byte)255;
     }
 
-    // 指定流场汇聚的目的地（例如水晶、基地、领袖角色）。
     public void SetTarget(int col, int row) {
         if (col < 0 || col >= cols || row < 0 || row >= rows) { return; }
         if (targetCol != col || targetRow != row) {
@@ -116,158 +118,263 @@ public class FlowField {
         }
     }
 
-    // 重构集成场与向量场。
-    // 只有在障碍物发生变化或目标移动时才需调用。
+    private void ComputeBorderFlowCell(int c, int r) {
+        int cCnt = this.cols;
+        int rCnt = this.rows;
+        int rBase = r * cCnt;
+        int idx = rBase + c;
+        byte[] costs = this.costField;
+        int[] integ = this.integrationField;
+        int unr = FlowField.Unreachable;
+        if (costs[idx] >= (byte)255 || integ[idx] >= unr || (c == this.targetCol && r == this.targetRow)) {
+            return;
+        }
+        int bestCost = integ[idx];
+        int bestDir = -1;
+        int[] n8c = FlowField.s_n8C;
+        int[] n8r = FlowField.s_n8R;
+        for (int d = 0; d < 8; d = d + 1) {
+            int dc = n8c[d];
+            int dr = n8r[d];
+            int nc = c + dc;
+            int nr = r + dr;
+            if (nc >= 0 && nc < cCnt && nr >= 0 && nr < rCnt) {
+                int nrBase = nr * cCnt;
+                int nIdx = nrBase + nc;
+                if (costs[nIdx] < (byte)255) {
+                    if (dc != 0 && dr != 0) {
+                        if (costs[rBase + nc] >= (byte)255 || costs[nrBase + c] >= (byte)255) {
+                            continue;
+                        }
+                    }
+                    int nCost = integ[nIdx];
+                    if (nCost < bestCost) {
+                        bestCost = nCost;
+                        bestDir = d;
+                    }
+                }
+            }
+        }
+        if (bestDir >= 0) {
+            this.flowDirX[idx] = FlowField.s_n8DirX[bestDir];
+            this.flowDirY[idx] = FlowField.s_n8DirY[bestDir];
+        }
+    }
+
     public void Rebuild() {
         if (targetCol < 0 || targetRow < 0) { return; }
 
-        int total = cols * rows;
-        for (int i = 0; i < total; i = i + 1) {
-            integrationField[i] = FlowField.Unreachable;
-            flowDirX[i] = 0.0f;
-            flowDirY[i] = 0.0f;
-            inQueue[i] = false;
+        int cCnt = this.cols;
+        int rCnt = this.rows;
+        int total = cCnt * rCnt;
+        byte[] costs = this.costField;
+        int[] integ = this.integrationField;
+        float[] fx = this.flowDirX;
+        float[] fy = this.flowDirY;
+        bool[] inQ = this.inQueue;
+        int[] q = this.queue;
+        int qCap = this.queueCap;
+        int unr = FlowField.Unreachable;
+
+        if (this.queueHead != this.queueTail) {
+            for (int i = 0; i < total; i = i + 1) {
+                integ[i] = unr;
+                fx[i] = 0.0f;
+                fy[i] = 0.0f;
+                inQ[i] = false;
+            }
+        } else {
+            for (int i = 0; i < total; i = i + 1) {
+                integ[i] = unr;
+                fx[i] = 0.0f;
+                fy[i] = 0.0f;
+            }
         }
 
-        // 目标点集成代价为 0
-        int targetIdx = Index(targetCol, targetRow);
-        integrationField[targetIdx] = 0;
+        int targetIdx = targetRow * cCnt + targetCol;
+        integ[targetIdx] = 0;
 
-        // SPFA 环形队列初始化（配合 inQueue 保证队内元素数 <= totalCells，绝不溢出）
-        queueHead = 0;
-        queueTail = 0;
-        queue[queueTail] = targetIdx;
-        queueTail = queueTail + 1;
-        inQueue[targetIdx] = true;
+        int qHead = 0;
+        int qTail = 1;
+        q[0] = targetIdx;
+        inQ[targetIdx] = true;
 
-        // 1. 波前扩散计算集成场 (Integration Field)
-        while (queueHead != queueTail) {
-            int curIdx = queue[queueHead];
-            queueHead = queueHead + 1;
-            if (queueHead >= queueCap) { queueHead = 0; }
-            inQueue[curIdx] = false;
+        bool pow2Cols = (cCnt & (cCnt - 1)) == 0;
+        int colMask = cCnt - 1;
+        long invCols32 = (!pow2Cols && total <= 65536 && cCnt <= 16384)
+            ? (((1L << 32) + (long)cCnt - 1L) / (long)cCnt)
+            : 0L;
+        int totalMinusCols = total - cCnt;
+        int cLast = cCnt - 1;
 
-            int curIntCost = integrationField[curIdx];
-            int curR = curIdx / cols;
-            int curC = curIdx - curR * cols;
+        while (qHead != qTail) {
+            int curIdx = q[qHead];
+            qHead = qHead + 1;
+            if (qHead >= qCap) { qHead = 0; }
+            inQ[curIdx] = false;
 
-            // 4-邻居遍历：展开 1D 偏移快速索引，规避重复乘法与数组开销
-            if (curC + 1 < cols) {
+            int curIntCost = integ[curIdx];
+            int curC;
+            if (pow2Cols) {
+                curC = curIdx & colMask;
+            } else if (invCols32 != 0L) {
+                int curR = (int)(((long)curIdx * invCols32) >> 32);
+                curC = curIdx - curR * cCnt;
+            } else {
+                int curR = curIdx / cCnt;
+                curC = curIdx - curR * cCnt;
+            }
+
+            if (curC < cLast) {
                 int nIdx = curIdx + 1;
-                byte cCost = costField[nIdx];
+                byte cCost = costs[nIdx];
                 if (cCost < (byte)255) {
                     int newCost = curIntCost + (int)cCost;
-                    if (newCost < integrationField[nIdx]) {
-                        integrationField[nIdx] = newCost;
-                        if (!inQueue[nIdx]) {
-                            inQueue[nIdx] = true;
-                            queue[queueTail] = nIdx;
-                            queueTail = queueTail + 1;
-                            if (queueTail >= queueCap) { queueTail = 0; }
+                    if (newCost < integ[nIdx]) {
+                        integ[nIdx] = newCost;
+                        if (!inQ[nIdx]) {
+                            inQ[nIdx] = true;
+                            q[qTail] = nIdx;
+                            qTail = qTail + 1;
+                            if (qTail >= qCap) { qTail = 0; }
                         }
                     }
                 }
             }
             if (curC > 0) {
                 int nIdx = curIdx - 1;
-                byte cCost = costField[nIdx];
+                byte cCost = costs[nIdx];
                 if (cCost < (byte)255) {
                     int newCost = curIntCost + (int)cCost;
-                    if (newCost < integrationField[nIdx]) {
-                        integrationField[nIdx] = newCost;
-                        if (!inQueue[nIdx]) {
-                            inQueue[nIdx] = true;
-                            queue[queueTail] = nIdx;
-                            queueTail = queueTail + 1;
-                            if (queueTail >= queueCap) { queueTail = 0; }
+                    if (newCost < integ[nIdx]) {
+                        integ[nIdx] = newCost;
+                        if (!inQ[nIdx]) {
+                            inQ[nIdx] = true;
+                            q[qTail] = nIdx;
+                            qTail = qTail + 1;
+                            if (qTail >= qCap) { qTail = 0; }
                         }
                     }
                 }
             }
-            if (curR + 1 < rows) {
-                int nIdx = curIdx + cols;
-                byte cCost = costField[nIdx];
+            if (curIdx < totalMinusCols) {
+                int nIdx = curIdx + cCnt;
+                byte cCost = costs[nIdx];
                 if (cCost < (byte)255) {
                     int newCost = curIntCost + (int)cCost;
-                    if (newCost < integrationField[nIdx]) {
-                        integrationField[nIdx] = newCost;
-                        if (!inQueue[nIdx]) {
-                            inQueue[nIdx] = true;
-                            queue[queueTail] = nIdx;
-                            queueTail = queueTail + 1;
-                            if (queueTail >= queueCap) { queueTail = 0; }
+                    if (newCost < integ[nIdx]) {
+                        integ[nIdx] = newCost;
+                        if (!inQ[nIdx]) {
+                            inQ[nIdx] = true;
+                            q[qTail] = nIdx;
+                            qTail = qTail + 1;
+                            if (qTail >= qCap) { qTail = 0; }
                         }
                     }
                 }
             }
-            if (curR > 0) {
-                int nIdx = curIdx - cols;
-                byte cCost = costField[nIdx];
+            if (curIdx >= cCnt) {
+                int nIdx = curIdx - cCnt;
+                byte cCost = costs[nIdx];
                 if (cCost < (byte)255) {
                     int newCost = curIntCost + (int)cCost;
-                    if (newCost < integrationField[nIdx]) {
-                        integrationField[nIdx] = newCost;
-                        if (!inQueue[nIdx]) {
-                            inQueue[nIdx] = true;
-                            queue[queueTail] = nIdx;
-                            queueTail = queueTail + 1;
-                            if (queueTail >= queueCap) { queueTail = 0; }
+                    if (newCost < integ[nIdx]) {
+                        integ[nIdx] = newCost;
+                        if (!inQ[nIdx]) {
+                            inQ[nIdx] = true;
+                            q[qTail] = nIdx;
+                            qTail = qTail + 1;
+                            if (qTail >= qCap) { qTail = 0; }
                         }
                     }
                 }
             }
         }
+        this.queueHead = qHead;
+        this.queueTail = qTail;
 
-        // 2. 计算向量场 (Vector Field)
-        // 遍历所有 8 个邻居寻找集成代价最小的邻居，求出下坡方向向量
-        for (int r = 0; r < rows; r = r + 1) {
-            int rBase = r * cols;
-            for (int c = 0; c < cols; c = c + 1) {
-                int idx = rBase + c;
-                if (costField[idx] >= (byte)255 || integrationField[idx] >= Unreachable || (c == targetCol && r == targetRow)) {
-                    continue;
+        if (rCnt <= 2 || cCnt <= 2) {
+            for (int r = 0; r < rCnt; r = r + 1) {
+                for (int c = 0; c < cCnt; c = c + 1) {
+                    this.ComputeBorderFlowCell(c, r);
                 }
+            }
+            this.isDirty = false;
+            return;
+        }
 
-                int bestCost = integrationField[idx];
+        for (int c = 0; c < cCnt; c = c + 1) {
+            this.ComputeBorderFlowCell(c, 0);
+            this.ComputeBorderFlowCell(c, rCnt - 1);
+        }
+
+        float[] dirX8 = FlowField.s_n8DirX;
+        float[] dirY8 = FlowField.s_n8DirY;
+        int tCol = this.targetCol;
+        int tRow = this.targetRow;
+        for (int r = 1; r < rCnt - 1; r = r + 1) {
+            this.ComputeBorderFlowCell(0, r);
+            int rBase = r * cCnt;
+            for (int c = 1; c < cLast; c = c + 1) {
+                int idx = rBase + c;
+                if (costs[idx] >= (byte)255) { continue; }
+                int bestCost = integ[idx];
+                if (bestCost >= unr || (c == tCol && r == tRow)) { continue; }
+
+                int iN = idx - cCnt;
+                int iE = idx + 1;
+                int iS = idx + cCnt;
+                int iW = idx - 1;
+                bool oN = costs[iN] < (byte)255;
+                bool oE = costs[iE] < (byte)255;
+                bool oS = costs[iS] < (byte)255;
+                bool oW = costs[iW] < (byte)255;
+
                 int bestDir = -1;
-
-                for (int d = 0; d < 8; d = d + 1) {
-                    int dc = s_n8C[d];
-                    int dr = s_n8R[d];
-                    int nc = c + dc;
-                    int nr = r + dr;
-
-                    if (nc >= 0 && nc < cols && nr >= 0 && nr < rows) {
-                        int nrBase = nr * cols;
-                        int nIdx = nrBase + nc;
-                        if (costField[nIdx] < (byte)255) {
-                            if (dc != 0 && dr != 0) {
-                                // 对角切角安全校验：任一正交邻格不可通行则禁止斜切
-                                if (costField[rBase + nc] >= (byte)255 || costField[nrBase + c] >= (byte)255) {
-                                    continue;
-                                }
-                            }
-                            int nCost = integrationField[nIdx];
-                            if (nCost < bestCost) {
-                                bestCost = nCost;
-                                bestDir = d;
-                            }
-                        }
+                if (oN) {
+                    int v0 = integ[iN];
+                    if (v0 < bestCost) { bestCost = v0; bestDir = 0; }
+                    if (oE && costs[iN + 1] < (byte)255) {
+                        int v1 = integ[iN + 1];
+                        if (v1 < bestCost) { bestCost = v1; bestDir = 1; }
+                    }
+                }
+                if (oE) {
+                    int v2 = integ[iE];
+                    if (v2 < bestCost) { bestCost = v2; bestDir = 2; }
+                    if (oS && costs[iS + 1] < (byte)255) {
+                        int v3 = integ[iS + 1];
+                        if (v3 < bestCost) { bestCost = v3; bestDir = 3; }
+                    }
+                }
+                if (oS) {
+                    int v4 = integ[iS];
+                    if (v4 < bestCost) { bestCost = v4; bestDir = 4; }
+                    if (oW && costs[iS - 1] < (byte)255) {
+                        int v5 = integ[iS - 1];
+                        if (v5 < bestCost) { bestCost = v5; bestDir = 5; }
+                    }
+                }
+                if (oW) {
+                    int v6 = integ[iW];
+                    if (v6 < bestCost) { bestCost = v6; bestDir = 6; }
+                    if (oN && costs[iN - 1] < (byte)255) {
+                        int v7 = integ[iN - 1];
+                        if (v7 < bestCost) { bestCost = v7; bestDir = 7; }
                     }
                 }
 
                 if (bestDir >= 0) {
-                    flowDirX[idx] = s_n8DirX[bestDir];
-                    flowDirY[idx] = s_n8DirY[bestDir];
+                    fx[idx] = dirX8[bestDir];
+                    fy[idx] = dirY8[bestDir];
                 }
             }
+            this.ComputeBorderFlowCell(cLast, r);
         }
 
         isDirty = false;
     }
 
-    // O(1) 采样任意世界坐标处的流场速度方向向量。
-    // 输出单位化向量 (vx, vy)。
     public void SampleWorldVelocity(double wx, double wy, out float vx, out float vy) {
         if (isDirty) {
             Rebuild();
@@ -282,7 +389,7 @@ public class FlowField {
             return;
         }
 
-        int idx = Index(c, r);
+        int idx = r * cols + c;
         vx = flowDirX[idx];
         vy = flowDirY[idx];
     }

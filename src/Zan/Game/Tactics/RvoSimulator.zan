@@ -4,7 +4,6 @@ using Zan.Game.Core;
 namespace Zan.Game.Tactics;
 
 // RTS 海量单位集群互斥避障（Reciprocal Velocity Obstacles - RVO2 / ORCA）模拟系统。
-// 彻底解决红警、帝国时代、魔兽与塔防中“万人行军重叠穿模、窄道剧烈抖动卡死、原地互不相让”等运动学顽疾。
 public class RvoSimulator {
     public int maxAgents;
     public int agentCount;
@@ -23,49 +22,46 @@ public class RvoSimulator {
     public SpatialHash2D spatialGrid;
     public int[] neighborBuf;
     public int maxNeighbors;
-    private int[] neighborSeen;
-    private int neighborStamp;
+    private int[] visitedBuckets;
 
-    // 空闲槽位栈 + 紧凑活跃列表：AddAgent O(1) 取槽、RemoveAgent O(1) 释放，
-    // Step 三个阶段只遍历活跃单位，消除对非活跃槽位的无效空转循环。
     public int[] freeStack;
     public int freeTop;
     public int[] activeList;
     public int[] activePos;
 
     public RvoSimulator(int capacity, int cellSize) {
-        this.maxAgents = capacity > 16 ? capacity : 1024;
+        int cap = capacity > 16 ? capacity : 1024;
+        this.maxAgents = cap;
         this.agentCount = 0;
 
-        this.active = new bool[maxAgents];
-        this.agentIds = new int[maxAgents];
-        this.posX = new double[maxAgents];
-        this.posY = new double[maxAgents];
-        this.velX = new double[maxAgents];
-        this.velY = new double[maxAgents];
-        this.prefVx = new double[maxAgents];
-        this.prefVy = new double[maxAgents];
-        this.radius = new double[maxAgents];
-        this.maxSpeed = new double[maxAgents];
+        this.active = new bool[cap];
+        this.agentIds = new int[cap];
+        this.posX = new double[cap];
+        this.posY = new double[cap];
+        this.velX = new double[cap];
+        this.velY = new double[cap];
+        this.prefVx = new double[cap];
+        this.prefVy = new double[cap];
+        this.radius = new double[cap];
+        this.maxSpeed = new double[cap];
 
-        this.freeStack = new int[maxAgents];
-        for (int i = 0; i < maxAgents; i = i + 1) {
-            this.freeStack[i] = maxAgents - 1 - i;
+        int[] fs = new int[cap];
+        int[] ap = new int[cap];
+        for (int i = 0; i < cap; i = i + 1) {
+            fs[i] = cap - 1 - i;
+            ap[i] = -1;
         }
-        this.freeTop = maxAgents;
-        this.activeList = new int[maxAgents];
-        this.activePos = new int[maxAgents];
-        for (int i = 0; i < maxAgents; i = i + 1) {
-            this.activePos[i] = -1;
-        }
+        this.freeStack = fs;
+        this.freeTop = cap;
+        this.activeList = new int[cap];
+        this.activePos = ap;
 
         int gridCell = cellSize > 8 ? cellSize : 48;
-        this.spatialGrid = SpatialHash2D.Create(gridCell, maxAgents);
+        this.spatialGrid = SpatialHash2D.Create(gridCell, cap);
 
         this.maxNeighbors = 32;
-        this.neighborBuf = new int[maxNeighbors];
-        this.neighborSeen = new int[maxAgents];
-        this.neighborStamp = 0;
+        this.neighborBuf = new int[32];
+        this.visitedBuckets = new int[32];
     }
 
     public static RvoSimulator Create(int capacity, int cellSize) {
@@ -75,7 +71,6 @@ public class RvoSimulator {
     public int AgentCount { get { return agentCount; } }
     public int Capacity { get { return maxAgents; } }
 
-    // 添加或重用一个 RVO 运动体（O(1) 弹栈与紧凑表登记）。
     public int AddAgent(double x, double y, double r, double speed) {
         if (freeTop <= 0) { return -1; }
         freeTop = freeTop - 1;
@@ -127,123 +122,195 @@ public class RvoSimulator {
     public double GetVx(int slot) { return (slot >= 0 && slot < maxAgents) ? velX[slot] : 0.0; }
     public double GetVy(int slot) { return (slot >= 0 && slot < maxAgents) ? velY[slot] : 0.0; }
 
-    // 逐物理步更新互斥避障计算并推进位置（只遍历活跃单位段）。
-    public void Step(double dt) {
-        if (!(dt > 0.0) || (dt - dt) != 0.0 || agentCount <= 0) { return; }
-        double invDtHalf = 0.5 / dt;
+    private void AccumulateNeighbor(int i, int j, double px_i, double py_i, double r_i, double spd_i,
+                                    double pvx_i, double pvy_i, double vx_i, double vy_i,
+                                    double invDtHalf, double maxSep,
+                                    double[] pX, double[] pY, double[] vX, double[] vY, double[] rad,
+                                    ref double pushX, ref double pushY) {
+        double dx = pX[j] - px_i;
+        double dy = pY[j] - py_i;
+        double distSq = dx * dx + dy * dy;
+        double combinedR = r_i + rad[j];
 
-        // 1. 刷新空间哈希网格
-        spatialGrid.Clear();
-        for (int m = 0; m < agentCount; m = m + 1) {
-            int i = activeList[m];
-            spatialGrid.Insert(i, posX[i], posY[i], radius[i]);
+        if (distSq < 0.0001) {
+            double sign = i < j ? 1.0 : -1.0;
+            double perp = (((i + j) & 1) == 0 ? 1.0 : -1.0) * sign;
+            pushX = pushX - sign * spd_i * 0.8;
+            pushY = pushY - perp * spd_i * 0.4;
+            return;
         }
 
-        // 2. 针对每个活跃单位计算 RVO2 避让速度
-        for (int m = 0; m < agentCount; m = m + 1) {
-            int i = activeList[m];
-
-            double px_i = posX[i];
-            double py_i = posY[i];
-            double r_i = radius[i];
-            double spd_i = maxSpeed[i];
-
-            // 期望速度
-            double nvx = prefVx[i];
-            double nvy = prefVy[i];
-
-            // 检索周围邻居 (感知范围为自身半径的 3.5 倍) 并按时间戳去重
-            double senseRadius = r_i * 3.5;
-            int neighborCount = spatialGrid.QueryRange(px_i, py_i, senseRadius, neighborBuf, maxNeighbors);
-            this.neighborStamp = this.neighborStamp + 1;
-            if (this.neighborStamp <= 0) {
-                for (int u = 0; u < maxAgents; u = u + 1) { this.neighborSeen[u] = 0; }
-                this.neighborStamp = 1;
-            }
-            int curStamp = this.neighborStamp;
-
-            // 避让推力累加器
-            double pushX = 0.0;
-            double pushY = 0.0;
-
-            for (int k = 0; k < neighborCount; k = k + 1) {
-                int j = neighborBuf[k];
-                if (j == i || j < 0 || j >= maxAgents || !active[j]) { continue; }
-                if (this.neighborSeen[j] == curStamp) { continue; }
-                this.neighborSeen[j] = curStamp;
-
-                double dx = posX[j] - px_i;
-                double dy = posY[j] - py_i;
-                double distSq = dx * dx + dy * dy;
-                double combinedR = r_i + radius[j];
-
-                if (distSq < 0.0001) {
-                    // 两单位几乎完全重合：按 (i < j) 反对称产生互斥力，保证任意 (i, j) 必定分离
-                    double sign = i < j ? 1.0 : -1.0;
-                    double perp = (((i + j) & 1) == 0 ? 1.0 : -1.0) * sign;
-                    pushX = pushX - sign * spd_i * 0.8;
-                    pushY = pushY - perp * spd_i * 0.4;
-                    continue;
-                }
-
-                double combinedR2 = combinedR * combinedR;
-                if (distSq < combinedR2) {
-                    // 情况 A：已经发生物理重叠穿透！产生刚体排斥推力（各退一半）
+        double combinedR2 = combinedR * combinedR;
+        if (distSq < combinedR2) {
+            double dist = Math.Sqrt(distSq);
+            double invDist = 1.0 / dist;
+            double nx = dx * invDist;
+            double ny = dy * invDist;
+            double overlap = combinedR - dist;
+            double sepSpd = overlap * invDtHalf;
+            if (sepSpd > maxSep) { sepSpd = maxSep; }
+            pushX = pushX - nx * sepSpd;
+            pushY = pushY - ny * sepSpd;
+        } else {
+            double relVx = vx_i - vX[j];
+            double relVy = vy_i - vY[j];
+            double dot = relVx * dx + relVy * dy;
+            if (dot > 0.0) {
+                double maxDistSqForTau = 1.2 * (dot + 0.001);
+                if (distSq < maxDistSqForTau) {
+                    double timeToCollision = distSq / (dot + 0.001);
                     double dist = Math.Sqrt(distSq);
                     double invDist = 1.0 / dist;
                     double nx = dx * invDist;
                     double ny = dy * invDist;
-                    double overlap = combinedR - dist;
-                    // 推力大小与穿透深度成正比
-                    double sepSpd = overlap * invDtHalf;
-                    if (sepSpd > spd_i * 1.5) { sepSpd = spd_i * 1.5; }
-                    pushX = pushX - nx * sepSpd;
-                    pushY = pushY - ny * sepSpd;
-                } else {
-                    // 情况 B：尚未重叠但在未来时间窗口 tau 内存在碰撞风险 (RVO / VO 算法)
-                    double relVx = velX[i] - velX[j];
-                    double relVy = velY[i] - velY[j];
 
-                    // 相对位置与相对速度点积（若为正，表示正在远离，风险低）
-                    double dot = relVx * dx + relVy * dy;
-                    if (dot > 0.0) {
-                        // 相对速度正朝着对方逼近，仅在碰撞窗口内才开方计算法线
-                        double maxDistSqForTau = 1.2 * (dot + 0.001);
-                        if (distSq < maxDistSqForTau) {
-                            double timeToCollision = distSq / (dot + 0.001);
-                            double dist = Math.Sqrt(distSq);
-                            double invDist = 1.0 / dist;
-                            double nx = dx * invDist;
-                            double ny = dy * invDist;
+                    double sideX = -ny;
+                    double sideY = nx;
+                    double sideDot = pvx_i * sideX + pvy_i * sideY;
+                    if (sideDot < 0.0) {
+                        sideX = -sideX;
+                        sideY = -sideY;
+                    }
 
-                            // 侧向法向量 (-ny, nx)
-                            double sideX = -ny;
-                            double sideY = nx;
+                    double avoidanceFactor = (1.0 - timeToCollision * 0.8333333333333334) * spd_i * 0.35;
+                    pushX = pushX + sideX * avoidanceFactor;
+                    pushY = pushY + sideY * avoidanceFactor;
+                }
+            }
+        }
+    }
 
-                            // 根据左右侧倾向选边避让
-                            double sideDot = prefVx[i] * sideX + prefVy[i] * sideY;
-                            if (sideDot < 0.0) {
-                                sideX = -sideX;
-                                sideY = -sideY;
+    public void Step(double dt) {
+        int count = this.agentCount;
+        if (!(dt > 0.0) || (dt - dt) != 0.0 || count <= 0) { return; }
+        double invDtHalf = 0.5 / dt;
+
+        int[] actList = this.activeList;
+        bool[] actFlags = this.active;
+        double[] pX = this.posX;
+        double[] pY = this.posY;
+        double[] vX = this.velX;
+        double[] vY = this.velY;
+        double[] pfX = this.prefVx;
+        double[] pfY = this.prefVy;
+        double[] rad = this.radius;
+        double[] mSpd = this.maxSpeed;
+        SpatialHash2D grid = this.spatialGrid;
+
+        grid.Clear();
+        for (int m = 0; m < count; m = m + 1) {
+            int i = actList[m];
+            grid.Insert(i, pX[i], pY[i], rad[i]);
+        }
+
+        int[] bHead = grid.bucketHead;
+        int[] bNext = grid.nextEntry;
+        int[] bIds = grid.entityIds;
+        double[] gPosX = grid.posX;
+        double[] gPosY = grid.posY;
+        double[] gRad = grid.radius;
+        double invCS = grid.invCellSize;
+        double maxInsR = grid.maxInsertRadius;
+        int tMask = grid.tableMask;
+        int[] vBuckets = this.visitedBuckets;
+        int cap = this.maxAgents;
+        int maxN = this.maxNeighbors;
+        if (maxN > this.neighborBuf.Length) { maxN = this.neighborBuf.Length; }
+
+        for (int m = 0; m < count; m = m + 1) {
+            int i = actList[m];
+
+            double px_i = pX[i];
+            double py_i = pY[i];
+            double r_i = rad[i];
+            double spd_i = mSpd[i];
+            double pvx_i = pfX[i];
+            double pvy_i = pfY[i];
+            double vx_i = vX[i];
+            double vy_i = vY[i];
+
+            double senseRadius = r_i * 3.5;
+            double pushX = 0.0;
+            double pushY = 0.0;
+            double maxSep = spd_i * 1.5;
+
+            if (grid.count > 0 && maxN > 0 && senseRadius >= 0.0
+                && (px_i - px_i) == 0.0 && (py_i - py_i) == 0.0 && (senseRadius - senseRadius) == 0.0) {
+                double effR = senseRadius + maxInsR;
+                int minCx = (int)Math.Floor((px_i - effR) * invCS);
+                int maxCx = (int)Math.Floor((px_i + effR) * invCS);
+                int minCy = (int)Math.Floor((py_i - effR) * invCS);
+                int maxCy = (int)Math.Floor((py_i + effR) * invCS);
+                long spanCells = ((long)maxCx - (long)minCx + 1L) * ((long)maxCy - (long)minCy + 1L);
+
+                if (spanCells > 0L && spanCells <= 32L) {
+                    int vCnt = 0;
+                    int hitCount = 0;
+                    bool doneQuery = false;
+                    for (int cx = minCx; cx <= maxCx && !doneQuery; cx = cx + 1) {
+                        long hx = (long)cx * 73856093L;
+                        for (int cy = minCy; cy <= maxCy; cy = cy + 1) {
+                            int bIdx = (int)((hx ^ ((long)cy * 19349663L)) & (long)tMask);
+                            bool dupB = false;
+                            for (int vb = 0; vb < vCnt; vb = vb + 1) {
+                                if (vBuckets[vb] == bIdx) { dupB = true; break; }
                             }
+                            if (dupB) { continue; }
+                            vBuckets[vCnt] = bIdx;
+                            vCnt = vCnt + 1;
 
-                            double avoidanceFactor = (1.0 - timeToCollision * 0.8333333333333334) * spd_i * 0.35;
-                            pushX = pushX + sideX * avoidanceFactor;
-                            pushY = pushY + sideY * avoidanceFactor;
+                            int curr = bHead[bIdx];
+                            while (curr != -1) {
+                                double qdx = gPosX[curr] - px_i;
+                                double qdx2 = qdx * qdx;
+                                double totalR = senseRadius + gRad[curr];
+                                double totalR2 = totalR * totalR;
+
+                                if (qdx2 <= totalR2) {
+                                    double qdy = gPosY[curr] - py_i;
+                                    if (qdx2 + qdy * qdy <= totalR2) {
+                                        int j = bIds[curr];
+                                        hitCount = hitCount + 1;
+                                        if (j != i && j >= 0 && j < cap && actFlags[j]) {
+                                            this.AccumulateNeighbor(i, j, px_i, py_i, r_i, spd_i,
+                                                pvx_i, pvy_i, vx_i, vy_i, invDtHalf, maxSep,
+                                                pX, pY, vX, vY, rad, ref pushX, ref pushY);
+                                        }
+                                        if (hitCount >= maxN) {
+                                            doneQuery = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                curr = bNext[curr];
+                            }
+                            if (doneQuery) { break; }
                         }
+                    }
+                } else {
+                    int nCnt = grid.QueryRange(px_i, py_i, senseRadius, this.neighborBuf, maxN);
+                    for (int k = 0; k < nCnt; k = k + 1) {
+                        int j = this.neighborBuf[k];
+                        if (j == i || j < 0 || j >= cap || !actFlags[j]) { continue; }
+                        bool seenBefore = false;
+                        for (int pk = 0; pk < k; pk = pk + 1) {
+                            if (this.neighborBuf[pk] == j) { seenBefore = true; break; }
+                        }
+                        if (seenBefore) { continue; }
+                        this.AccumulateNeighbor(i, j, px_i, py_i, r_i, spd_i,
+                            pvx_i, pvy_i, vx_i, vy_i, invDtHalf, maxSep,
+                            pX, pY, vX, vY, rad, ref pushX, ref pushY);
                     }
                 }
             }
 
-            // 合成新速度：期望速度 + 避让调整
-            nvx = nvx + pushX;
-            nvy = nvy + pushY;
+            double nvx = pvx_i + pushX;
+            double nvy = pvy_i + pushY;
             if (nvx != nvx || (nvx - nvx) != 0.0 || nvy != nvy || (nvy - nvy) != 0.0) {
                 nvx = 0.0;
                 nvy = 0.0;
             }
 
-            // 速度钳制不超过自身最大移速（平方比较避免多余开方，单次除法算缩放比）
             double curSpd2 = nvx * nvx + nvy * nvy;
             double maxSpd2 = spd_i * spd_i;
             if (curSpd2 > maxSpd2) {
@@ -253,15 +320,14 @@ public class RvoSimulator {
                 nvy = nvy * scale;
             }
 
-            velX[i] = nvx;
-            velY[i] = nvy;
+            vX[i] = nvx;
+            vY[i] = nvy;
         }
 
-        // 3. 推进位置（紧凑活跃段推进）
-        for (int m = 0; m < agentCount; m = m + 1) {
-            int i = activeList[m];
-            posX[i] = posX[i] + velX[i] * dt;
-            posY[i] = posY[i] + velY[i] * dt;
+        for (int m = 0; m < count; m = m + 1) {
+            int i = actList[m];
+            pX[i] = pX[i] + vX[i] * dt;
+            pY[i] = pY[i] + vY[i] * dt;
         }
     }
 }
